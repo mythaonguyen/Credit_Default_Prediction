@@ -1,0 +1,352 @@
+---
+title: "HW3"
+author: "My Nguyen"
+date: "2025-04-04"
+output:
+  word_document: default
+  html_document: default
+---
+
+```{r messages=FALSE, warnings=FALSE}
+library(tidyverse, quietly=TRUE)
+library(tidymodels, quietly=TRUE)
+library(parallel)
+library(doParallel)
+library(themis)
+library(kernlab)
+```
+
+```{r subsetData}
+set.seed(3287)
+df.raw <- read.csv("/Users/nguyenthaomy/Downloads/default_of_credit_card_clients.csv", skip=1)
+df.raw <- df.raw %>%
+  rename(Default = default.payment.next.month) %>% select(-ID) %>%
+  select(-SEX, -MARRIAGE) %>%
+  mutate(Default=factor(if_else(Default==1, "Yes", "No")))
+df.split <- initial_split(df.raw, prop=0.20)
+df.train <- training(df.split)
+df.test <- testing(df.split)
+```
+
+# Question 1
+
+Run a command to check the percentage of "Yes" and "No" values for the `Default`
+variable. Write a sentence that completes the following: "If a model were to 
+predict 'no' all the time, it's accuracy would be about ______."
+```{r}
+table(df.raw$Default) / length(df.raw$Default) * 100
+```
+If the model were to predict 'no' all the time, it's accuracy would be about 77.88% correct. 
+
+# Question 2
+
+
+```{r}
+library(recipes)
+library(dplyr)
+recipe_obj <- recipe(Default ~ ., data = df.raw) %>%
+  step_downsample(Default)
+
+balanced.train <-prep(recipe_obj, training = df.train)
+df.train.balance <- bake(balanced.train, new_data = NULL)
+
+#to test it _ this should give 50 - 50% of yes and no
+table(df.train.balance$Default) / length(df.train.balance$Default) * 100
+```
+
+
+# Question 3
+
+Create a logistic regression model to predict Default using all other variables.
+
+```{r}
+logis.balanced <- glm(Default ~., data = df.train.balance, family=binomial)
+logis <- glm(Default ~., data = df.train, family=binomial)
+```
+
+# Question 4
+
+Use cross-validation to tune an radial basis function SVM model using the
+downsampled training set, finding values of `cost` and `rbf_sigma` that maximize
+accuracy. Your tuning process should include a graph of accuracy vs. tuning
+parameters to make sure that you've found good parameters. 
+```{r}
+library(e1071)
+library(parallel)
+library(doParallel)
+library(patchwork)
+library(rsample)
+library(tune)
+library(parsnip)
+library(future)
+```
+```{r}
+plan(multisession, workers = 4)
+```
+
+```{r}
+svm.spec <- svm_rbf(mode = "classification", cost = tune(), rbf_sigma = tune())
+param.grid <- grid_regular(cost(c(0, 2)), rbf_sigma(c(-1, 1)), levels = 5)
+
+# Set up cross-validation (2-fold, repeated 2 times) - my computer is burning up 
+df.train.balance.cv <- vfold_cv(df.train.balance, v = 2, repeats = 2)
+svm.tune.balanced <- svm.spec |>
+  tune_grid(Default ~ ., resamples = df.train.balance.cv, grid = param.grid)
+autoplot(svm.tune.balanced)
+```
+cost to maximize the accuracy is 1. 
+rbf_sigma to maximize the accuracy is 0.1
+
+
+# Question 5
+
+Use cross-validation to tune an radial basis function SVM model using the full
+training set without downsampling, finding values of `cost` and `rbf_sigma` that
+maximize accuracy. Your tuning process should include a graph of accuracy vs.
+tuning parameters to make sure that you've found good parameters. 
+```{r}
+df.train.cv <- vfold_cv(df.train, v = 2, repeats = 2)
+svm.tune <- svm.spec |>
+  tune_grid(Default ~ ., resamples = df.train.cv, grid = param.grid)
+autoplot(svm.tune)
+```
+cost to maximize the accuracy is 1. (in the range of 1:4). 
+rbf_sigma to maximize the accuracy is 0.1
+
+
+# Question 6
+
+Use cross-validation to tune a single-hidden-layer neural network using the
+downsampled training set, finding values of `hidden_units` and `penalty` that
+maximize accuracy. To get best results, you may have to add centering and
+scaling to your recipe. Your tuning process should include a graph of accuracy
+vs. tuning parameters to make sure that you've found good parameters.
+
+```{r}
+rec <- recipe(Default ~ ., data = df.train.balance) %>%
+  step_center(all_predictors()) %>%
+  step_scale(all_predictors())
+
+mod.spec <- mlp(engine = "nnet", mode = "classification", 
+                hidden_units = tune(), penalty = tune())
+
+# Workflow
+mod.workflow <- workflow() %>%
+  add_recipe(rec) %>%
+  add_model(mod.spec)
+
+param.grid <- grid_regular(
+  hidden_units(range = c(1, 10)), 
+  penalty(range = c(0, 1)),       
+  levels = 5
+)
+
+tune.balance <- mod.workflow %>%
+  tune_grid(resamples = df.train.balance.cv, grid = param.grid)
+
+autoplot(tune.balance)
+```
+`hidden_units` that maximizes accuracy: 5
+`penalty` that maximizes accuracy: 1
+
+# Question 7
+
+Use cross-validation to tune a single-hidden-layer model using the full training
+set without downsampling, finding values of `penalty` and `hidden_units` that
+maximize accuracy. Your tuning process should include a graph of accuracy vs.
+tuning parameters to make sure that you've found good parameters.
+
+```{r}
+rec <- recipe(Default ~ ., data = df.train) %>%
+  step_center(all_predictors()) %>%
+  step_scale(all_predictors())
+
+mod.workflow <- workflow() %>%
+  add_recipe(rec) %>% #different workflow- not redefining 
+  add_model(mod.spec)
+
+tune.train <- mod.workflow %>%
+  tune_grid(resamples = df.train.cv, grid = param.grid)
+
+autoplot(tune.train)
+```
+`hidden_units` that maximizes accuracy: ~0.5
+`penalty` that maximizes accuracy: between 1 and 1.778
+
+# Question 8
+
+Create final fitted models for each of the models you tuned in previous parts,
+then plot ROC curves for all six models: two each of logistic regression, SVM
+and neural network. Ideally, use `ggplot` to superimpose these curves together
+on one graph for each comparison. You should use the `df.test` data set in the
+creation of the ROC curves. One reason we held so many data points out was to
+be able to give you one big data set where `No` and `Yes` occur at their
+"natural" proportions. You could think of this as simulating the long-term use
+of the model after it was trained with the training set.
+
+```{r}
+logis.balanced.pred <- predict(logis.balanced, df.test, type = "response")
+logis.pred <- predict(logis, df.test, type = "response")
+
+
+```
+
+```{r}
+
+svm.tune.balanced.best <- select_best(svm.tune.balanced, metric="accuracy")
+svm.balanced.final <- svm.spec |> finalize_model(svm.tune.balanced.best) |>
+  fit(Default ~ ., data=df.test)
+
+svm.tune.best <- select_best(svm.tune, metric="accuracy")
+svm.final <- svm.spec |> finalize_model(svm.tune.best) |>
+  fit(Default ~ ., data=df.test)
+
+svm.balanced.pred <- predict(svm.balanced.final, df.test, type = "prob") %>%
+  bind_cols(df.test) %>%
+  select(Default, .pred_Yes)
+
+svm.pred <- predict(svm.final, df.test, type = "prob") %>%
+  bind_cols(df.test) %>%
+  select(Default, .pred_Yes)
+
+svm.balanced.pred <- predict(svm.balanced.final, df.test, type = "prob") %>%
+  bind_cols(df.test) %>%
+  select(Default, .pred_Yes)
+svm.pred <- predict(svm.final, df.test, type = "prob") %>%
+  bind_cols(df.test) %>%
+  select(Default, .pred_Yes)
+```
+
+```{r}
+#NN
+nn.balanced.best <- select_best(tune.balance, metric="accuracy")
+nn.balanced.final <- mod.workflow |> finalize_workflow(nn.balanced.best) |> fit(data=df.test)
+
+nn.train.best <- select_best(tune.train, metric="accuracy")
+nn.balanced.final <- mod.workflow |> finalize_workflow(nn.train.best ) |> fit(data=df.test)
+
+
+nn.balanced.pred <- predict(nn.balanced.final, df.test, type = "prob") %>%
+  bind_cols(df.test) %>%
+  select(Default, .pred_Yes)
+
+nn.pred <- predict(nn.balanced.final, df.test, type = "prob") %>%
+  bind_cols(df.test) %>%
+  select(Default, .pred_Yes)
+
+```
+
+```{r}
+library(pROC)
+
+# Interpolate all ROC curves to the same length 
+logis.balanced.roc <- roc(response= df.test$Default, predictor=logis.balanced.pred)
+logis.roc <- roc(df.test$Default, logis.pred)
+svm.balanced.roc <- roc(response =df.test$Default, predictor=svm.balanced.pred$.pred_Yes)
+svm.roc <- roc(df.test$Default, svm.pred$.pred_Yes)
+nn.balanced.roc <- roc(response=df.test$Default,predictor= nn.balanced.pred$.pred_Yes)
+nn.roc <- roc(df.test$Default, nn.pred$.pred_Yes)
+
+```
+
+```{r}
+library(ggplot2)
+
+
+roc_data1 <- rbind(
+  
+  data.frame(FPR = logis.roc$specificities, 
+             TPR = logis.roc$sensitivities, 
+             Model = "Logistic Full"),
+  
+  data.frame(FPR = svm.roc$specificities, 
+             TPR = svm.roc$sensitivities, 
+             Model = "SVM Full"),
+  
+  data.frame(FPR = nn.roc$specificities, 
+             TPR = nn.roc$sensitivities, 
+             Model = "NN Full")
+)
+roc_data2 <- rbind(
+    data.frame(FPR = logis.balanced.roc$specificities, 
+             TPR = logis.balanced.roc$sensitivities, 
+             Model = "Logistic Balanced"),
+    data.frame(FPR = svm.balanced.roc$specificities, 
+             TPR = svm.balanced.roc$sensitivities, 
+             Model = "SVM Balanced"),
+    data.frame(FPR = nn.balanced.roc$specificities, 
+             TPR = nn.balanced.roc$sensitivities, 
+             Model = "NN Balanced")
+)
+
+# Plot the ROC curves
+g1<- ggplot(roc_data1, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +  # Diagonal line (random classifier)
+  labs(title = "ROC Curves for All Models",
+       x = "False Positive Rate (FPR)",
+       y = "True Positive Rate (TPR)") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+```
+
+# Plot the ROC curves
+```{r}
+g2<-ggplot(roc_data2, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +  # Diagonal line (random classifier)
+  labs(title = "ROC Curves for All Models",
+       x = "False Positive Rate (FPR)",
+       y = "True Positive Rate (TPR)") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+g1 +g2
+```
+
+
+# Question 9
+
+Write a paragraph that describes what you see in the ROC plot(s). Which models
+seemed to perform better overall, according to the ROC curves? Which models
+performed very similarly to one another? How did the models trained using the
+downsampled data set compare to the models trained with the whole training set?
+
+Answer: 
+Surprisingly from the curve, ROCs from full models and balanced models are relatively similar. The split was crucial for all 6 curves to be visible. The best model in both case is the SVM model. This is proven by the shape of the curve being on top of other curves - more area under the curve - higher AUC. We will see this in answer for question 10. Two conclusions could be made with the assumption that my code was correct ...:
+1. Training set size and bias are not as important in this case 
+2. SVM performs the best regardless. 
+
+
+# Question 10
+
+Calculate sensitivity and specificity for all six of your final models. With
+that information, and the information from the previous parts, write a final
+paragraph that summarizes what you see as the effect of balancing "Yes" and "No"
+on the final models that were created.
+
+Given what you saw in the ROC curves, can you think of any other way you might 
+achieve the same results without balancing the data set first?
+
+```{r}
+
+auc_table <- data.frame(
+  Model = c("Logistic", "Logistic Balanced", "SVM", "SVM Balanced", "NN", "NN Balanced"),
+  AUC = c(auc (logis.roc), auc (logis.balanced.roc), 
+          auc (svm.roc), auc (svm.balanced.roc),
+          auc (nn.roc), auc (nn.balanced.roc))
+)
+auc_table
+```
+SVM is the best predicting model from AUC scores of both plain train and balanced. SVM and NN in the balanced and unbalanced models seem to not be impacted by the size of the training data set (6000 and 2778) or that the data set is biased(high percentage of no). If we look closely: 
+```{r}
+head(svm.balanced.pred$.pred_Yes)
+head(svm.pred$.pred_Yes)
+```
+Both predictions are every similar with marginal differences. This suggests that while balancing the dataset can sometimes lead to slight improvements, it did not make a dramatic difference in performance for the SVM or NN models. 
+To fix my conclusion from earlier: 
+1. Training set size and bias is important for logistic regression. It helps with making better predictions overall.  
+2. SVM performs the best regardless. 
+3. This prediction is 'easy' as there are only two viable answers- yes or no, and some of the explanatory being categorical - continuous nature of the output
+
+
